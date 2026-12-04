@@ -20,10 +20,6 @@ on:
         description: "Max jm-v7-wip patch number"
         required: true
         default: "0175"
-  push:
-    branches: [main]
-    paths:
-      - ".github/workflows/build-universal.yml"
 
 permissions:
   contents: read
@@ -72,7 +68,7 @@ jobs:
             build-essential pkg-config ninja-build git curl ca-certificates \
             unzip zip file binutils \
             python3 python3-pip python3-venv \
-            libx11-dev libxcb1-dev libxshmfence-dev \
+            libx11-dev libx11-xcb-dev libxcb1-dev libxshmfence-dev \
             libxcb-randr0-dev libxcb-dri3-dev libxcb-present-dev \
             libxcb-shm0-dev libxcb-sync-dev libxcb-xfixes0-dev \
             zlib1g-dev libdrm-dev libudev-dev glslang-tools \
@@ -86,6 +82,12 @@ jobs:
           meson --version
           ninja --version
           llvm-config --version || true
+          # prepare-x11-headers.sh needs header-only X11/XCB from the host:
+          for f in /usr/include/xcb/xcb.h /usr/include/X11/Xlib-xcb.h \
+                   /usr/include/X11/xshmfence.h; do
+            test -f "$f" || { echo "missing header: $f" >&2; exit 1; }
+          done
+          echo "X11/XCB headers present"
 
       - name: Set up Android NDK
         run: |
