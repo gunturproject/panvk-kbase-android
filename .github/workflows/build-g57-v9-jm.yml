@@ -1,0 +1,186 @@
+name: build-g57-v9-jm
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "Kbase profile under profiles/ (without .json)"
+        required: true
+        default: "g57-v9-jm"
+      api:
+        description: "Android API level used for the bionic build"
+        required: true
+        default: "29"
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/build-g57-v9-jm.yml"
+      - "profiles/g57-v9-jm.json"
+      - "patches/jm-v9/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-g57-v9-jm-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      PROFILE: ${{ inputs.profile || 'g57-v9-jm' }}
+      ANDROID_API: ${{ inputs.api || '29' }}
+      PANVK_JOBS: 4
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Free disk space
+        run: |
+          set -eu
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost \
+                      /usr/local/lib/android/sdk/ndk-bundle \
+                      "$AGENT_TOOLSDIRECTORY/CodeQL" || true
+          sudo apt-get clean
+          df -h / /mnt || true
+
+      - name: Install host build dependencies
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config ninja-build git curl ca-certificates \
+            unzip zip file binutils \
+            python3 python3-pip python3-venv \
+            libx11-dev libxcb1-dev libxshmfence-dev \
+            libxcb-randr0-dev libxcb-dri3-dev libxcb-present-dev \
+            libxcb-shm0-dev libxcb-sync-dev libxcb-xfixes0-dev \
+            zlib1g-dev llvm llvm-dev clang libclang-dev
+          # Mesa's clc / mesa_clc needs clang-cpp and libclc; package names are
+          # versioned on Ubuntu, so try the usual candidates and keep going.
+          for p in libclang-cpp18-dev libclang-cpp-dev libclc-18-dev libclc-dev libclc-19-dev; do
+            sudo apt-get install -y --no-install-recommends "$p" || true
+          done
+          python3 -m pip install --upgrade --break-system-packages \
+            meson mako pyyaml packaging
+          meson --version
+          ninja --version
+          llvm-config --version || true
+
+      - name: Set up Android NDK
+        run: |
+          set -eu
+          NDK_ROOT=""
+          if [ -n "${ANDROID_NDK_ROOT:-}" ] && [ -d "$ANDROID_NDK_ROOT" ]; then
+            NDK_ROOT="$ANDROID_NDK_ROOT"
+          elif [ -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk" ]; then
+            NDK_ROOT="$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/ndk/* | sort -V | tail -n1)"
+          fi
+          if [ -z "$NDK_ROOT" ]; then
+            echo "No preinstalled NDK, downloading r27c"
+            curl -fsSL -o /tmp/ndk.zip \
+              https://dl.google.com/android/repository/android-ndk-r27c-linux.zip
+            mkdir -p "$HOME/ndk"
+            unzip -q /tmp/ndk.zip -d "$HOME/ndk"
+            rm -f /tmp/ndk.zip
+            NDK_ROOT="$HOME/ndk/android-ndk-r27c"
+          fi
+          echo "Using NDK: $NDK_ROOT"
+          echo "ANDROID_NDK_ROOT=$NDK_ROOT" >> "$GITHUB_ENV"
+          cat "$NDK_ROOT/source.properties"
+
+      - name: Fetch pinned Mesa
+        run: |
+          set -eu
+          ./scripts/fetch-mesa.sh
+          git -C work/mesa rev-parse HEAD
+          git -C work/mesa describe --tags || true
+
+      - name: Build host codegen tools
+        run: ./scripts/bootstrap-host-tools.sh
+
+      - name: Apply patch series for ${{ env.PROFILE }}
+        run: ./scripts/apply-patches.sh --profile "$PROFILE"
+
+      - name: Build Android/bionic PanVK (${{ env.PROFILE }})
+        run: |
+          set -eu
+          ./scripts/build-android.sh --profile "$PROFILE" --api "$ANDROID_API"
+          ls -l "dist/android-$PROFILE/"
+
+      - name: Validate ELF and ICD exports
+        run: ./scripts/validate-binary.sh --abi android "dist/android-$PROFILE/libvulkan_panfrost.so"
+
+      - name: Assemble artifact metadata
+        run: |
+          set -eu
+          OUT="dist/android-$PROFILE"
+          python3 scripts/capture-matrix.py --mesa work/mesa --out "$OUT"
+          MESA_SHA="$(python3 -c "import json;print(json.load(open('sources.lock'))['mesaCommit'])")"
+          PSID="$(python3 scripts/compute-patch-series-id.py --profile "$PROFILE")"
+          python3 - "$PROFILE" "$MESA_SHA" "$PSID" "$ANDROID_API" "$OUT" <<'PY'
+          import datetime, json, os, sys
+          profile, sha, psid, api, out = sys.argv[1:6]
+          p = json.load(open(f"profiles/{profile}.json"))
+          meta = {
+              "schemaVersion": 1,
+              "name": f"Mesa-PanVK-Android-dev-{profile}-{sha[:8]}",
+              "author": "panvk-kbase-android (GitHub Actions)",
+              "packageVersion": "dev",
+              "vendor": "Mesa",
+              "driverVersion": f"Mesa 26.3.0-devel (git-{sha[:8]})",
+              "minApi": int(api),
+              "description": f"CI dev build for profile {profile}",
+              "libraryName": "libvulkan_panfrost.so",
+              "abi": "android-aarch64-bionic",
+              "backend": "panvk-kbase",
+              "kernelInterface": p.get("kernelInterface", "mali_kbase"),
+              "profile": profile,
+              "panArch": p.get("panArch"),
+              "frontend": p.get("frontend"),
+              "kbaseUapi": p.get("kbaseUapi"),
+              "gpu": p.get("gpu"),
+              "gpuId": p.get("gpuId"),
+              "device": p.get("device"),
+              "soc": p.get("soc"),
+              "sourceCommit": sha,
+              "patchSeriesId": psid,
+              "prerelease": True,
+              "published": False,
+              "buildDate": datetime.datetime.utcnow().strftime("%Y-%m-%d"),
+              "ci": {
+                  "workflow": os.environ.get("GITHUB_WORKFLOW"),
+                  "runId": os.environ.get("GITHUB_RUN_ID"),
+                  "sha": os.environ.get("GITHUB_SHA"),
+              },
+          }
+          with open(os.path.join(out, "meta.json"), "w") as f:
+              json.dump(meta, f, indent=2)
+              f.write("\n")
+          print(json.dumps(meta, indent=2))
+          PY
+          (cd "$OUT" && sha256sum libvulkan_panfrost.so > SHA256SUMS.txt)
+          cat "$OUT/SHA256SUMS.txt"
+
+      - name: Package artifact
+        run: |
+          set -eu
+          OUT="dist/android-$PROFILE"
+          MESA_SHA8="$(python3 -c "import json;print(json.load(open('sources.lock'))['mesaCommit'][:8])")"
+          ZIP="dist/Mesa-PanVK-Android-dev-$PROFILE-$MESA_SHA8.zip"
+          (cd dist && zip -qr "$(basename "$ZIP")" "android-$PROFILE")
+          ls -l dist/
+          sha256sum "$ZIP" | tee dist/ZIP-SHA256.txt
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mesa-PanVK-Android-dev-${{ env.PROFILE }}
+          path: dist/android-${{ env.PROFILE }}/
+          if-no-files-found: error
+          retention-days: 30
