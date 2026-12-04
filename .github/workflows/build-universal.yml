@@ -111,16 +111,20 @@ jobs:
       - name: Prepare universal tree (all patch families)
         run: |
           set -eu
-          git -C work/mesa worktree add -b p115g-final work/mesa-universal 5a07217f034b3e50d8c7c7794f97a2df1742613b
+          # NB: a relative path passed to `git -C work/mesa worktree add` resolves
+          # against work/mesa, so the destination must be absolute.
+          MESA_WT="$PWD/work/mesa-universal"
+          git -C work/mesa worktree add -b p115g-final "$MESA_WT" 5a07217f034b3e50d8c7c7794f97a2df1742613b
           chmod +x scripts/*.sh || true
-          sh ./scripts/prepare-rc5-tree.sh --mesa work/mesa-universal \
+          sh ./scripts/prepare-rc5-tree.sh --mesa "$MESA_WT" \
             --csf-max "$CSF_MAX" --wip-max "$WIP_MAX"
-          git -C work/mesa-universal rev-parse HEAD
+          git -C "$MESA_WT" rev-parse HEAD
+          echo "MESA_WT=$MESA_WT" >> "$GITHUB_ENV"
 
       - name: Build universal Android ICD
         run: |
           set -eu
-          MESA=work/mesa-universal ./scripts/build-android.sh --profile g615-v11-csf --api "$ANDROID_API"
+          MESA="$MESA_WT" ./scripts/build-android.sh --profile g615-v11-csf --api "$ANDROID_API"
           mkdir -p dist/android-universal
           cp dist/android-g615-v11-csf/libvulkan_panfrost.so dist/android-universal/
           ls -l dist/android-universal/
