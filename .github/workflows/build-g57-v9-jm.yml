@@ -60,7 +60,8 @@ jobs:
             libx11-dev libxcb1-dev libxshmfence-dev \
             libxcb-randr0-dev libxcb-dri3-dev libxcb-present-dev \
             libxcb-shm0-dev libxcb-sync-dev libxcb-xfixes0-dev \
-            zlib1g-dev llvm llvm-dev clang libclang-dev
+            zlib1g-dev libdrm-dev libudev-dev glslang-tools \
+            llvm llvm-dev clang libclang-dev
           # Mesa's clc / mesa_clc needs clang-cpp and libclc; package names are
           # versioned on Ubuntu, so try the usual candidates and keep going.
           for p in libclang-cpp18-dev libclang-cpp-dev libclc-18-dev libclc-dev libclc-19-dev; do
