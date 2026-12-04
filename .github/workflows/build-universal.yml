@@ -1,0 +1,195 @@
+name: build-universal
+
+# Universal PanVK ICD (Mali v6-v14 in one .so) built the way the release
+# driver is built: prepare-rc5-tree.sh applies every patch family in strict
+# mode, then build-android.sh compiles with the g615-v11-csf cross profile.
+# This is the tree that passes 41/41 on G57 v9 (Lenovo TB336FU), so it is the
+# right artifact for a G57 JM phone (e.g. Infinix X6853 / MT6789).
+on:
+  workflow_dispatch:
+    inputs:
+      api:
+        description: "Android API level used for the bionic build"
+        required: true
+        default: "29"
+      csf_max:
+        description: "Max csf-v11 patch number"
+        required: true
+        default: "233"
+      wip_max:
+        description: "Max jm-v7-wip patch number"
+        required: true
+        default: "0175"
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/build-universal.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-universal-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      ANDROID_API: ${{ inputs.api || '29' }}
+      CSF_MAX: ${{ inputs.csf_max || '233' }}
+      WIP_MAX: ${{ inputs.wip_max || '0175' }}
+      PANVK_JOBS: 4
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Free disk space
+        run: |
+          set -eu
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost \
+                      /usr/local/lib/android/sdk/ndk-bundle \
+                      "$AGENT_TOOLSDIRECTORY/CodeQL" || true
+          sudo apt-get clean
+          df -h / /mnt || true
+
+      - name: Install host build dependencies
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config ninja-build git curl ca-certificates \
+            unzip zip file binutils \
+            python3 python3-pip python3-venv \
+            libx11-dev libxcb1-dev libxshmfence-dev \
+            libxcb-randr0-dev libxcb-dri3-dev libxcb-present-dev \
+            libxcb-shm0-dev libxcb-sync-dev libxcb-xfixes0-dev \
+            zlib1g-dev libdrm-dev libudev-dev glslang-tools \
+            llvm llvm-dev clang libclang-dev
+          for p in libclang-cpp18-dev libclang-cpp-dev libclc-18-dev libclc-dev libclc-19-dev; do
+            sudo apt-get install -y --no-install-recommends "$p" || true
+          done
+          python3 -m pip install --upgrade --break-system-packages \
+            meson mako pyyaml packaging
+          meson --version
+          ninja --version
+          llvm-config --version || true
+
+      - name: Set up Android NDK
+        run: |
+          set -eu
+          NDK_ROOT=""
+          if [ -n "${ANDROID_NDK_ROOT:-}" ] && [ -d "$ANDROID_NDK_ROOT" ]; then
+            NDK_ROOT="$ANDROID_NDK_ROOT"
+          elif [ -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk" ]; then
+            NDK_ROOT="$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/ndk/* | sort -V | tail -n1)"
+          fi
+          if [ -z "$NDK_ROOT" ]; then
+            echo "No preinstalled NDK, downloading r27c"
+            curl -fsSL -o /tmp/ndk.zip \
+              https://dl.google.com/android/repository/android-ndk-r27c-linux.zip
+            mkdir -p "$HOME/ndk"
+            unzip -q /tmp/ndk.zip -d "$HOME/ndk"
+            rm -f /tmp/ndk.zip
+            NDK_ROOT="$HOME/ndk/android-ndk-r27c"
+          fi
+          echo "Using NDK: $NDK_ROOT"
+          echo "ANDROID_NDK_ROOT=$NDK_ROOT" >> "$GITHUB_ENV"
+          cat "$NDK_ROOT/source.properties"
+
+      - name: Fetch pinned Mesa
+        run: |
+          set -eu
+          ./scripts/fetch-mesa.sh
+          git -C work/mesa rev-parse HEAD
+
+      - name: Prepare universal tree (all patch families)
+        run: |
+          set -eu
+          git -C work/mesa worktree add -b p115g-final work/mesa-universal 5a07217f034b3e50d8c7c7794f97a2df1742613b
+          ./scripts/prepare-rc5-tree.sh --mesa work/mesa-universal \
+            --csf-max "$CSF_MAX" --wip-max "$WIP_MAX"
+          git -C work/mesa-universal rev-parse HEAD
+
+      - name: Build universal Android ICD
+        run: |
+          set -eu
+          MESA=work/mesa-universal ./scripts/build-android.sh --profile g615-v11-csf --api "$ANDROID_API"
+          mkdir -p dist/android-universal
+          cp dist/android-g615-v11-csf/libvulkan_panfrost.so dist/android-universal/
+          ls -l dist/android-universal/
+
+      - name: Validate ELF and ICD exports
+        run: ./scripts/validate-binary.sh --abi android dist/android-universal/libvulkan_panfrost.so
+
+      - name: Assemble artifact metadata
+        run: |
+          set -eu
+          OUT="dist/android-universal"
+          MESA_SHA="$(python3 -c "import json;print(json.load(open('sources.lock'))['mesaCommit'])")"
+          PSID="$(python3 scripts/compute-patch-series-id.py --profile g57-v9-jm)"
+          python3 - "$MESA_SHA" "$PSID" "$ANDROID_API" "$OUT" "$CSF_MAX" "$WIP_MAX" <<'PY'
+          import datetime, json, os, sys
+          sha, psid, api, out, csf_max, wip_max = sys.argv[1:7]
+          g57 = json.load(open("profiles/g57-v9-jm.json"))
+          meta = {
+              "schemaVersion": 1,
+              "name": f"Mesa-PanVK-Android-universal-{sha[:8]}",
+              "author": "panvk-kbase-android (GitHub Actions)",
+              "packageVersion": "dev",
+              "vendor": "Mesa",
+              "driverVersion": f"Mesa 26.3.0-devel (git-{sha[:8]})",
+              "minApi": int(api),
+              "description": "Universal CI dev build (v6-v14, all patch families)",
+              "libraryName": "libvulkan_panfrost.so",
+              "abi": "android-aarch64-bionic",
+              "backend": "panvk-kbase",
+              "kernelInterface": "mali_kbase",
+              "universal": True,
+              "panArch": g57.get("panArch"),
+              "frontend": g57.get("frontend"),
+              "gpu": g57.get("gpu"),
+              "gpuId": g57.get("gpuId"),
+              "device": g57.get("device"),
+              "soc": g57.get("soc"),
+              "kbaseUapi": g57.get("kbaseUapi"),
+              "sourceCommit": sha,
+              "patchSeriesId": psid,
+              "csfMax": csf_max,
+              "wipMax": wip_max,
+              "prerelease": True,
+              "published": False,
+              "buildDate": datetime.datetime.utcnow().strftime("%Y-%m-%d"),
+              "ci": {
+                  "workflow": os.environ.get("GITHUB_WORKFLOW"),
+                  "runId": os.environ.get("GITHUB_RUN_ID"),
+                  "sha": os.environ.get("GITHUB_SHA"),
+              },
+          }
+          with open(os.path.join(out, "meta.json"), "w") as f:
+              json.dump(meta, f, indent=2)
+              f.write("\n")
+          print(json.dumps(meta, indent=2))
+          PY
+          (cd "$OUT" && sha256sum libvulkan_panfrost.so > SHA256SUMS.txt)
+          cat "$OUT/SHA256SUMS.txt"
+
+      - name: Package artifact
+        run: |
+          set -eu
+          MESA_SHA8="$(python3 -c "import json;print(json.load(open('sources.lock'))['mesaCommit'][:8])")"
+          (cd dist && zip -qr "Mesa-PanVK-Android-universal-$MESA_SHA8.zip" android-universal)
+          ls -l dist/
+          sha256sum "dist/Mesa-PanVK-Android-universal-$MESA_SHA8.zip" | tee dist/ZIP-SHA256.txt
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mesa-PanVK-Android-universal
+          path: dist/android-universal/
+          if-no-files-found: error
+          retention-days: 30
