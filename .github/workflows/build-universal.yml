@@ -112,7 +112,8 @@ jobs:
         run: |
           set -eu
           git -C work/mesa worktree add -b p115g-final work/mesa-universal 5a07217f034b3e50d8c7c7794f97a2df1742613b
-          ./scripts/prepare-rc5-tree.sh --mesa work/mesa-universal \
+          chmod +x scripts/*.sh || true
+          sh ./scripts/prepare-rc5-tree.sh --mesa work/mesa-universal \
             --csf-max "$CSF_MAX" --wip-max "$WIP_MAX"
           git -C work/mesa-universal rev-parse HEAD
 
